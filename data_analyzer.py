@@ -1,3 +1,17 @@
+"""
+Модуль предварительной обработки и анализа данных NeuralIDOR DataAnalyzer.
+
+Этот модуль отвечает за полный цикл подготовки данных для моделей машинного обучения:
+1. Загрузка CSV-таблиц поведения и JSON-графов вызовов API.
+2. Проверка доступности GPU-ускорения для TensorFlow.
+3. Разведочный анализ (EDA), включая поиск статистических выбросов методом IQR.
+4. Заполнение пропущенных значений с помощью алгоритма K-ближайших соседей (KNN).
+5. Кодирование категориальных и целевых переменных.
+6. Векторизация графов вызовов в последовательности токенов фиксированной длины.
+7. Балансировка обучающей выборки методом RandomOverSampler (оверсэмплинг).
+8. Подготовка отложенного тестового набора с выравниванием признакового пространства.
+"""
+
 import os
 import json
 import pandas as pd
@@ -12,20 +26,25 @@ from sklearn.model_selection import train_test_split
 from imblearn.over_sampling import SMOTE
 from collections import Counter
 
-# Set seaborn theme and default figure size
 sns.set_theme(style="whitegrid")
 plt.rcParams['figure.figsize'] = (12, 6)
 
+
 class DataAnalyzer:
     """
-    Класс DataAnalyzer предназначен для полного цикла обработки данных.
-    Включает загрузку, первичный анализ, очистку от пропусков, кодирование
-    категориальных признаков и подготовку выборок для обучения нейронной сети.
+    Класс DataAnalyzer предназначен для полного цикла обработки и подготовки данных.
+    
+    Объединяет табличные признаки сессий пользователей и их графы вызовов API,
+    проводит чистку, нормализацию, устранение дисбаланса и приведение
+    структур данных к формату, ожидаемому нейросетевыми и классическими моделями.
     """
     def __init__(self, csv_path: str, json_path: str):
         """
-        Инициализация анализатора с путями к файлам и создание объектов
-        трансформации данных.
+        Инициализация анализатора с путями к входным файлам и создание объектов трансформации.
+
+        Аргументы:
+            csv_path (str): Путь к файлу CSV с признаками поведения сессий.
+            json_path (str): Путь к файлу JSON с графами вызовов API.
         """
         self.csv_path = csv_path
         self.json_path = json_path
@@ -42,8 +61,11 @@ class DataAnalyzer:
 
     def check_gpu(self) -> None:
         """
-        Выполняет проверку аппаратного обеспечения. Определяет наличие
-        графического процессора и настраивает динамическое выделение памяти.
+        Проверяет доступность GPU-ускорения для TensorFlow на текущей системе.
+        
+        В случае наличия совместимого графического ускорителя, настраивает
+        динамическое выделение памяти (memory growth) для предотвращения
+        монополизации всей VRAM процессом.
         """
         print("--- STARTING HARDWARE VERIFICATION ---")
         gpus = tf.config.list_physical_devices('GPU')
@@ -60,8 +82,13 @@ class DataAnalyzer:
 
     def load_data(self) -> None:
         """
-        Загружает данные из CSV и JSON файлов. Проводит базовую очистку
-        индексных колонок и проверяет целостность файлов.
+        Загружает данные из CSV и JSON файлов в память.
+        
+        Выполняет очистку нежелательных колонок индексов, строит
+        индексное соответствие для графов вызовов по полю '_id' и
+        создает словарь уникальных API-узлов (vocabulary), преобразуя
+        строковые идентификаторы узлов в целочисленные индексы токенов
+        (токен 0 зарезервирован для PADDING, токен 1 — для UNKNOWN).
         """
         print("--- STARTING DATA LOADING ---")
         try:
@@ -74,13 +101,11 @@ class DataAnalyzer:
                 self.json_data = json.load(f)
             self.json_map = {item['_id']: item.get('call_graph', []) for item in self.json_data}
             
-            # Build vocabulary of unique node IDs from training set
             nodes = set()
             for item in self.json_data:
                 for edge in item.get('call_graph', []):
                     if edge.get('fromId'): nodes.add(edge.get('fromId'))
                     if edge.get('toId'): nodes.add(edge.get('toId'))
-            # 0 is padding, 1 is unknown
             self.vocab = {node_id: idx + 2 for idx, node_id in enumerate(sorted(nodes))}
             
             print(f"SUCCESS: Loaded {len(self.df)} rows from CSV.")
@@ -92,7 +117,16 @@ class DataAnalyzer:
 
     def _get_node_sequence(self, call_graph: Optional[List[Dict[str, str]]]) -> np.ndarray:
         """
-        Преобразует граф вызовов в последовательность токенов API-узлов.
+        Преобразует реберный граф вызовов сессии в плоский вектор последовательностей API-токенов.
+        
+        Для каждого ребра (fromId -> toId) извлекает целочисленный токен из словаря vocab.
+        Последовательность усекается до max_seq_len или дополняется нулями (padding) до этого же размера.
+
+        Аргументы:
+            call_graph (list, optional): Список ребер графа вызовов с ключами 'fromId' и 'toId'.
+
+        Возвращает:
+            np.ndarray: Вектор токенов размера (max_seq_len,) типа int32.
         """
         seq = []
         if call_graph:
@@ -108,8 +142,11 @@ class DataAnalyzer:
 
     def perform_eda(self) -> None:
         """
-        Проводит разведочный анализ данных. Выводит информацию о типах,
-        статистические метрики и состояние пропущенных значений.
+        Выполняет разведочный анализ данных загруженного датафрейма.
+        
+        Выводит в консоль информацию о размерности данных, типах полей,
+        количестве пропущенных значений для каждой колонки и сводные
+        описательные статистические метрики числовых признаков.
         """
         if self.df is None: return
         print("--- STARTING EXPLORATORY DATA ANALYSIS ---")
@@ -124,8 +161,16 @@ class DataAnalyzer:
 
     def detect_outliers_iqr(self, column: str) -> pd.DataFrame:
         """
-        Идентифицирует статистические выбросы в указанной колонке,
-        используя метод межквартильного размаха.
+        Идентифицирует строки с выбросами в указанной числовой колонке.
+        
+        Использует метод межквартильного интервала (IQR). Находит границы
+        [Q1 - 1.5 * IQR, Q3 + 1.5 * IQR] и фильтрует значения вне этого диапазона.
+
+        Аргументы:
+            column (str): Имя исследуемой числовой колонки.
+
+        Возвращает:
+            pd.DataFrame: Подмножество исходных данных, содержащих выбросы.
         """
         print(f"--- ANALYZING OUTLIERS FOR COLUMN: {column} ---")
         q1 = self.df[column].quantile(0.25)
@@ -141,8 +186,12 @@ class DataAnalyzer:
 
     def visualize_behavior(self) -> None:
         """
-        Создает графики распределения длительности запросов и
-        соотношения длины последовательности к уникальности API.
+        Строит и отображает интерактивные графики распределения поведенческих метрик.
+        
+        Создает три графика:
+        1. Boxplot длительности доступа к API по классам.
+        2. Scatterplot длины последовательностей против уникальности API.
+        3. Violinplot распределения уникальных обращений к API.
         """
         if self.df is None: return
         print("--- GENERATING BEHAVIOR VISUALIZATIONS ---")
@@ -160,7 +209,9 @@ class DataAnalyzer:
 
     def plot_json_stats(self) -> None:
         """
-        Визуализирует сложность графов вызовов на основе данных из JSON.
+        Строит и выводит гистограмму распределения сложности графов вызовов.
+        
+        Сложность оценивается по количеству ребер в каждом графе сессии.
         """
         if not self.json_data: return
         print("--- GENERATING JSON METRICS VISUALIZATION ---")
@@ -174,8 +225,15 @@ class DataAnalyzer:
 
     def handle_missing_knn(self, n_neighbors: int = 5, is_test=False) -> None:
         """
-        Заполняет пропущенные значения в числовых признаках с помощью
-        алгоритма К-ближайших соседей.
+        Заполняет пропуски в числовых данных методом K-ближайших соседей (KNNImputer).
+        
+        Перед импутацией признаки временно масштабируются с помощью StandardScaler,
+        после чего восстанавливаются в исходный масштаб.
+
+        Аргументы:
+            n_neighbors (int): Количество соседей для вычисления пропущенного значения.
+            is_test (bool): Если True, imputer работает в режиме инференса (трансформации)
+                            без переобучения на тестовой выборке.
         """
         if self.df is None: return
         print(f"--- STARTING KNN IMPUTATION (K={n_neighbors}, TEST_MODE={is_test}) ---")
@@ -195,8 +253,12 @@ class DataAnalyzer:
 
     def encode_categorical(self) -> None:
         """
-        Преобразует строковые категории в числовые векторы и применяет
-        One-Hot кодирование для признаков окружения.
+        Кодирует категориальные признаки датафрейма в числовое представление.
+        
+        Выполняет LabelEncoding для целевой метки 'classification' и One-Hot
+        кодирование (get_dummies) для колонок 'ip_type' и 'source' с удалением
+        первого столбца (drop_first=True) для избежания мультиколлинеарности.
+        Определяет финальный список признаков feature_columns.
         """
         if self.df is None: return
         print("--- STARTING CATEGORICAL ENCODING ---")
@@ -210,11 +272,24 @@ class DataAnalyzer:
 
     def prepare_for_training(self, target_column: str = 'classification', test_size: float = 0.2):
         """
-        Масштабирует данные, разделяет их на выборки и применяет RandomOverSampler
-        для балансировки классов (поддерживает мультимодальные данные).
+        Готовит мультимодальный обучающий пакет данных с балансировкой классов.
+        
+        Выполняет следующие шаги:
+        1. Преобразование графов в векторы токенов.
+        2. Разделение на обучающую и тестовую выборку с сохранением пропорций классов (stratify).
+        3. Масштабирование признаков с помощью RobustScaler.
+        4. Устранение дисбаланса классов в обучающей выборке методом случайного оверсэмплинга
+           (RandomOverSampler), объединяя табличные и строковые фичи на период балансировки.
+
+        Аргументы:
+            target_column (str): Имя целевой переменной.
+            test_size (float): Доля тестовой выборки.
+
+        Возвращает:
+            dict: Словарь с обучающими и тестовыми выборками табличных признаков,
+                  последовательностей API-токенов и целевых меток классов.
         """
         print("--- PREPARING TRAINING BUNDLE ---")
-        # Extract sequences aligned with rows
         sequences = []
         for _, row in self.df.iterrows():
             _id = row.get('_id')
@@ -225,7 +300,6 @@ class DataAnalyzer:
         X_tab = self.df[self.feature_columns]
         y = self.df[target_column]
         
-        # Split indices
         indices = np.arange(len(self.df))
         tr_idx, te_idx = train_test_split(indices, test_size=test_size, random_state=42, stratify=y)
         
@@ -243,7 +317,6 @@ class DataAnalyzer:
         x_te_tab_s = self.robust_scaler.transform(x_te_tab)
         
         print(f"BEFORE OVERSAMPLING: {Counter(y_tr)}")
-        # Combine tabular and sequence for oversampling
         from imblearn.over_sampling import RandomOverSampler
         ros = RandomOverSampler(random_state=42)
         
@@ -268,20 +341,30 @@ class DataAnalyzer:
 
     def prepare_test_data(self, test_csv_path: str, test_json_path: str):
         """
-        Выполняет предобработку новых тестовых данных, обеспечивая
-        совместимость признаков и последовательностей с обученной моделью.
+        Преобразует внешние тестовые данные, приводя их в соответствие с обученной моделью.
+        
+        Загружает CSV и JSON файлы, преобразует графы в API-последовательности,
+        заполняет пропуски на основе обученного ранее KNNImputer, выполняет OHE кодирование.
+        В случае несовпадения признаковых колонок с тренировочным набором (из-за отсутствия
+        редких категорий в тесте) дополняет недостающие признаки нулями. Масштабирует
+        данные обученным RobustScaler.
+
+        Аргументы:
+            test_csv_path (str): Путь к файлу CSV с новыми данными.
+            test_json_path (str): Путь к файлу JSON с новыми графами вызовов.
+
+        Возвращает:
+            tuple: (Масштабированная матрица признаков, Матрица токенов API, Оригинальный датафрейм)
         """
         print(f"--- PROCESSING EXTERNAL TEST FILE: {test_csv_path} ---")
         t_df = pd.read_csv(test_csv_path)
         if t_df.columns[0] in ['Unnamed: 0', '']: t_df = t_df.iloc[:, 1:]
         raw = t_df.copy()
         
-        # Load external test JSON call graphs
         with open(test_json_path, 'r') as f:
             test_json_data = json.load(f)
         test_json_map = {item['_id']: item.get('call_graph', []) for item in test_json_data}
         
-        # Preprocess test sequences
         test_sequences = []
         for _, row in t_df.iterrows():
             _id = row.get('_id')
@@ -298,3 +381,4 @@ class DataAnalyzer:
         scaled_x = self.robust_scaler.transform(final_x)
         print("STATUS: Test data alignment complete.")
         return scaled_x, X_test_seq, raw
+
